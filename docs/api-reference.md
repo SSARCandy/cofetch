@@ -114,7 +114,8 @@ req.method(cofetch::Request::Method::POST)   // GET | POST | PUT | PATCH | DEL
 
 - Only `http://` and `https://` URLs are accepted, for the request and for
   every redirect hop; anything else fails with `CURLE_UNSUPPORTED_PROTOCOL`.
-  Widen it per request with `.curl()` and `CURLOPT_PROTOCOLS_STR`.
+  Widen it per request with `.curl()` and `CURLOPT_PROTOCOLS_STR`
+  (`CURLOPT_PROTOCOLS` before libcurl 7.85).
 - A header containing CR, LF or NUL fails with `CURLE_BAD_FUNCTION_ARGUMENT`,
   and such a URL with `CURLE_URL_MALFORMAT`, before anything is sent.
 - The response body is buffered in memory and unbounded by default. For

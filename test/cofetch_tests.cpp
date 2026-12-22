@@ -888,6 +888,7 @@ TEST(Local, sockets_are_close_on_exec) {
       });
   io.run();
   EXPECT_TRUE(done);
+  ASSERT_NE(-1, flags);
   EXPECT_NE(0, flags & FD_CLOEXEC);
 }
 #endif
