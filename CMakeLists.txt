@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.14)
 
-project(cofetch VERSION 0.1.2 LANGUAGES CXX)
+project(cofetch VERSION 0.1.3 LANGUAGES CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
     set(COFETCH_TOP_LEVEL ON)

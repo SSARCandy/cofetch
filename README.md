@@ -102,7 +102,7 @@ target_link_libraries(your_app PRIVATE cofetch::cofetch)
 include(FetchContent)
 FetchContent_Declare(cofetch
     GIT_REPOSITORY https://github.com/SSARCandy/cofetch.git
-    GIT_TAG v0.1.2
+    GIT_TAG v0.1.3
 )
 FetchContent_MakeAvailable(cofetch)
 target_link_libraries(your_app PRIVATE cofetch::cofetch)
