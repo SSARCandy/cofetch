@@ -1,0 +1,36 @@
+# cofetch
+
+> Header-only async HTTP client for C++17/20: libcurl's multi interface driven by an ASIO `io_context`. One header (`#include <cofetch.h>`), namespace `cofetch`, any ASIO completion token (callback, `asio::use_future`, `asio::use_awaitable`, `asio::deferred`).
+
+Rules that matter when writing code against it:
+
+- Create one `cofetch::Client http(io);` per `asio::io_context` thread. It is not thread-safe, and it must outlive its in-flight requests.
+- Nothing happens until the `io_context` runs: call `io.run()`, or `io.poll()` from your own loop.
+- Build with the fluent chain and finish with the verb: `http.request(url).headers({...}).body(b).timeout(ms).post(token)`. Verbs: `get`, `post`, `put`, `patch`, `del`. Do not reuse a builder after the verb.
+- Shortcuts: `http.async_get(url, token)`, `http.async_post(url, body, token)`. General form: `http.async_perform(cofetch::Request, token)`.
+- Completion signature is always `void(cofetch::error_code, cofetch::Response)`. `error_code` is `std::error_code` (or `boost::system::error_code` with `COFETCH_USE_BOOST_ASIO`).
+- `ec` reports transport failures only (a `CURLcode` under `cofetch::curl_category()`). HTTP 4xx/5xx are not errors: check `res.is_ok()` or `res.http_code_`.
+- `Response` fields are public with a trailing underscore: `http_code_`, `data_` (body, already decompressed), `header_data_` (raw), `curl_code_`. Helpers: `is_ok()`, `error()`, `header(name)`, `headers()`.
+- Headers are whole lines, `{"content-type: application/json"}`, not key/value pairs.
+- Defaults: 5 s whole-transfer timeout, redirects not followed (`.follow_redirects()` to enable), only `http`/`https` URLs, response body unbounded (`.max_response_size(bytes)` for untrusted servers).
+- Cancellation uses ASIO cancellation slots (`asio::cancel_after`, `asio::bind_cancellation_slot`); a cancelled request completes with `asio::error::operation_aborted`.
+- Anything not wrapped goes through `.curl([](CURL* h) { curl_easy_setopt(h, ...); })`, which runs last on the easy handle.
+- `co_await` needs C++20; everything else works on C++17.
+
+## Docs
+
+- [API reference](https://raw.githubusercontent.com/SSARCandy/cofetch/main/docs/api-reference.md): every public symbol on one page, each with a minimal snippet
+- [README](https://raw.githubusercontent.com/SSARCandy/cofetch/main/README.md): overview, quick start, installation (vcpkg, FetchContent, manual)
+- [cofetch.h](https://raw.githubusercontent.com/SSARCandy/cofetch/main/include/cofetch.h): the whole library, with doc comments
+
+## Examples
+
+- [Examples index](https://raw.githubusercontent.com/SSARCandy/cofetch/main/examples/README.md): one focused program per topic
+- [Coroutines](https://raw.githubusercontent.com/SSARCandy/cofetch/main/examples/example_coroutine.cpp): dependent requests with `co_await`
+- [Errors](https://raw.githubusercontent.com/SSARCandy/cofetch/main/examples/example_errors.cpp): transport errors vs HTTP error statuses
+- [Cancellation](https://raw.githubusercontent.com/SSARCandy/cofetch/main/examples/example_cancellation.cpp): per-request time budget with `asio::cancel_after`
+- [Blocking wrapper](https://raw.githubusercontent.com/SSARCandy/cofetch/main/examples/example_sync.cpp): a synchronous facade over the async client
+
+## Optional
+
+- [Benchmarks](https://raw.githubusercontent.com/SSARCandy/cofetch/main/bench/README.md): numbers, environment, how to reproduce
