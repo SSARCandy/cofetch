@@ -41,6 +41,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -96,11 +97,25 @@ namespace detail {
 inline char ascii_lower(char c) {
   return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
 }
+// Field names come from the server, so the hash is FNV-1a over a
+// per-process random seed: a peer cannot precompute a set of names that all
+// land in one bucket and turn headers() quadratic.
+inline size_t hash_seed() noexcept {
+  static const size_t seed = [] {
+    std::random_device rd;
+    return (static_cast<size_t>(rd()) << (sizeof(size_t) * 4)) ^ rd();
+  }();
+  return seed;
+}
 struct CiHash {
   using is_transparent = void;
   size_t operator()(std::string_view s) const noexcept {
-    size_t h = 0;
-    for (char c : s) h = h * 31 + static_cast<unsigned char>(ascii_lower(c));
+    constexpr size_t kPrime =
+        sizeof(size_t) == 8 ? static_cast<size_t>(1099511628211ULL) : 16777619U;
+    size_t h = hash_seed();
+    for (char c : s) {
+      h = (h ^ static_cast<unsigned char>(ascii_lower(c))) * kPrime;
+    }
     return h;
   }
 };
@@ -261,6 +276,16 @@ class Request {
     return *this;
   }
   /**
+   * @brief Cap the response body at bytes, counted after decompression (so
+   * it also stops compression bombs). A larger body fails the transfer with
+   * CURLE_FILESIZE_EXCEEDED. 0, the default, means unlimited: set a cap
+   * whenever the server is not trusted, since the body is held in memory.
+   */
+  Request& max_response_size(size_t bytes) {
+    max_response_size_ = bytes;
+    return *this;
+  }
+  /**
    * @brief Escape hatch: fn runs on the underlying easy handle after
    * cofetch's own options, so it can set (or override) any CURLOPT_*.
    * The handle is scrubbed with curl_easy_reset before returning to the
@@ -276,7 +301,8 @@ class Request {
   std::vector<std::string> headers_;
   std::string body_;
   std::chrono::milliseconds timeout_{std::chrono::seconds{5}};
-  long max_redirects_ = 0;  // 0: do not follow redirects
+  long max_redirects_ = 0;        // 0: do not follow redirects
+  size_t max_response_size_ = 0;  // 0: unlimited
   std::function<void(CURL*)> curl_setup_;
 };
 
@@ -396,6 +422,10 @@ class Client {
       req_.follow_redirects(max);
       return *this;
     }
+    RequestBuilder& max_response_size(size_t bytes) {
+      req_.max_response_size(bytes);
+      return *this;
+    }
     RequestBuilder& curl(std::function<void(CURL*)> fn) {
       req_.curl(std::move(fn));
       return *this;
@@ -476,6 +506,12 @@ class Client {
   // reallocations to reach the few hundred bytes a typical block needs.
   static constexpr size_t kHeaderReserve = 1024;
 
+  // Upper bound on the body pre-allocation taken from Content-Length. The
+  // header is the server's claim, not a fact: trusting it blindly lets one
+  // response line make the client allocate (or fail to allocate) any amount.
+  // Larger bodies simply grow geometrically past this point.
+  static constexpr size_t kMaxBodyReserve = 64U * 1024U * 1024U;
+
   // One transfer's state. Nodes live in transfers_ while in flight and
   // move (spliced, never reallocated) to idle_ afterwards, together with
   // their configured easy handle, so a request costs neither a node nor a
@@ -490,6 +526,9 @@ class Client {
     Handler handler;
     std::list<Transfer>::iterator self;
     std::uint64_t id = 0;
+    size_t max_body = 0;       // Request::max_response_size; 0 = unlimited
+    bool too_large = false;    // body_write_cb hit max_body
+    bool cancellable = false;  // registered in cancellable_
     // Set when Request::curl ran on this handle: unknown options must be
     // wiped (curl_easy_reset + configure_handle) before the handle is
     // pooled, or they would leak into whatever request draws it next.
@@ -510,9 +549,32 @@ class Client {
   };
 
   void start(Request r, Handler h) {
+    // CR/LF in a header (or the URL, on libcurl versions that do not reject
+    // it themselves) would let whoever supplied the string append header
+    // lines or a whole second request; a NUL would silently truncate.
+    static constexpr std::string_view kForbidden("\r\n\0", 3);
+    if (r.url_.find_first_of(kForbidden) != std::string::npos) {
+      return fail(std::move(h), CURLE_URL_MALFORMAT);
+    }
+    curl_slist* chunk = nullptr;
+    for (const auto& header : r.headers_) {
+      const bool bad = header.find_first_of(kForbidden) != std::string::npos;
+      curl_slist* const next =
+          bad ? nullptr : curl_slist_append(chunk, header.c_str());
+      if (next == nullptr) {  // rejected, or out of memory
+        curl_slist_free_all(chunk);
+        return fail(std::move(h),
+                    bad ? CURLE_BAD_FUNCTION_ARGUMENT : CURLE_OUT_OF_MEMORY);
+      }
+      chunk = next;
+    }
+
     if (idle_.empty()) {
       CURL* const eh = curl_easy_init();
-      if (eh == nullptr) return fail(std::move(h), CURLE_FAILED_INIT);
+      if (eh == nullptr) {
+        curl_slist_free_all(chunk);
+        return fail(std::move(h), CURLE_FAILED_INIT);
+      }
       configure_handle(eh);
       transfers_.emplace_front(eh);
     } else {
@@ -526,6 +588,7 @@ class Client {
     t.handler = std::move(h);
     t.body = std::move(r.body_);
     t.id = ++next_transfer_id_;
+    t.max_body = r.max_response_size_;
 
     curl_easy_setopt(eh, CURLOPT_URL, r.url_.c_str());
     curl_easy_setopt(eh, CURLOPT_WRITEDATA, &t);
@@ -538,10 +601,6 @@ class Client {
                      r.max_redirects_ != 0 ? 1L : 0L);
     curl_easy_setopt(eh, CURLOPT_MAXREDIRS, r.max_redirects_);
 
-    curl_slist* chunk = nullptr;
-    for (const auto& header : r.headers_) {
-      chunk = curl_slist_append(chunk, header.c_str());
-    }
     // Always set: clears the previous transfer's list on pooled handles.
     curl_easy_setopt(eh, CURLOPT_HTTPHEADER, chunk);
     t.headers = chunk;
@@ -580,7 +639,15 @@ class Client {
     // The escape hatch runs last so it can override anything above.
     if (r.curl_setup_) {
       t.scrub_on_done = true;
-      r.curl_setup_(eh);
+      try {
+        r.curl_setup_(eh);
+      } catch (...) {
+        // The hook's exception goes to the caller of the initiating
+        // function; the transfer never starts and its handler is dropped.
+        const Handler dropped = std::move(t.handler);
+        retire(t, /*scrub=*/true);
+        throw;
+      }
     }
 
     auto slot = net::get_associated_cancellation_slot(t.handler);
@@ -589,6 +656,8 @@ class Client {
       // transfer (asio only guarantees clearing on handler destruction),
       // so a late emit must find nothing rather than follow a dangling
       // pointer. alive_ covers emits after ~Client.
+      cancellable_.emplace(t.id, it);
+      t.cancellable = true;
       slot.assign([this, alive = alive_, id = t.id](net::cancellation_type_t) {
         if (*alive) cancel(id);
       });
@@ -621,27 +690,28 @@ class Client {
   // transfer is torn down and the handler completes with
   // operation_aborted. No-op when the transfer already completed.
   void cancel(std::uint64_t id) {
-    for (auto& t : transfers_) {
-      if (t.id != id) continue;
-      // Also discards any DONE message this handle queued in the multi.
-      curl_multi_remove_handle(multi_, t.eh);
-      if (running_ > 0) --running_;
-      Handler handler = std::move(t.handler);
-      // Severed mid-flight: scrub before the handle is reused.
-      retire(t, /*scrub=*/true);
-      // Unlike normal completions this one is posted, not invoked: we are
-      // inside the cancellation emit, and completing here can destroy the
-      // very signal being emitted (asio::cancel_after owns its signal in
-      // the operation state the completion frees).
-      net::post(io_, net::bind_allocator(
-                         net::recycling_allocator<void>(),
-                         [h = std::move(handler)]() mutable {
-                           std::move(h)(
-                               error_code(net::error::operation_aborted),
-                               Response{CURLE_ABORTED_BY_CALLBACK, 0, {}, {}});
-                         }));
-      return;
-    }
+    // Indexed, not searched: a burst of timeouts cancelling N transfers
+    // would otherwise walk the in-flight list N times.
+    const auto found = cancellable_.find(id);
+    if (found == cancellable_.end()) return;
+    Transfer& t = *found->second;
+    // Also discards any DONE message this handle queued in the multi.
+    curl_multi_remove_handle(multi_, t.eh);
+    if (running_ > 0) --running_;
+    Handler handler = std::move(t.handler);
+    // Severed mid-flight: scrub before the handle is reused.
+    retire(t, /*scrub=*/true);
+    // Unlike normal completions this one is posted, not invoked: we are
+    // inside the cancellation emit, and completing here can destroy the
+    // very signal being emitted (asio::cancel_after owns its signal in
+    // the operation state the completion frees).
+    net::post(io_, net::bind_allocator(
+                       net::recycling_allocator<void>(),
+                       [h = std::move(handler)]() mutable {
+                         std::move(h)(
+                             error_code(net::error::operation_aborted),
+                             Response{CURLE_ABORTED_BY_CALLBACK, 0, {}, {}});
+                       }));
   }
 
   // Done with t (handler already moved out, handle no longer in the multi):
@@ -652,7 +722,13 @@ class Client {
   void retire(Transfer& t, bool scrub) {
     curl_slist_free_all(t.headers);
     t.headers = nullptr;
+    if (t.cancellable) {
+      cancellable_.erase(t.id);
+      t.cancellable = false;
+    }
     t.id = 0;
+    t.max_body = 0;
+    t.too_large = false;
     t.scrub_on_done = false;
     t.buffer.clear();  // moved-from: valid but unspecified until cleared
     t.header_buffer.clear();
@@ -676,6 +752,18 @@ class Client {
     curl_easy_setopt(eh, CURLOPT_WRITEFUNCTION, body_write_cb);
     curl_easy_setopt(eh, CURLOPT_HEADERFUNCTION, header_cb);
     curl_easy_setopt(eh, CURLOPT_NOSIGNAL, 1L);
+    // An HTTP client: without this a URL (or a redirect) decides the
+    // protocol, and libcurl speaks file://, ftp://, gopher://, dict://...
+    // A Request::curl hook can widen the set again.
+#if LIBCURL_VERSION_NUM >= 0x075500  // 7.85.0
+    curl_easy_setopt(eh, CURLOPT_PROTOCOLS_STR, "http,https");
+    curl_easy_setopt(eh, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
+#else
+    curl_easy_setopt(eh, CURLOPT_PROTOCOLS,
+                     static_cast<long>(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    curl_easy_setopt(eh, CURLOPT_REDIR_PROTOCOLS,
+                     static_cast<long>(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+#endif
 #if LIBCURL_VERSION_NUM >= 0x075000  // 7.80.0
     // Cap connection reuse age; on older libcurl the option is absent and
     // pooled connections simply live longer.
@@ -694,28 +782,55 @@ class Client {
   }
 
   void set_body(const Transfer& t) {
-    curl_easy_setopt(t.eh, CURLOPT_POSTFIELDSIZE,
-                     static_cast<long>(t.body.size()));
+    // _LARGE: a long is 32 bits on Windows and would truncate (or turn
+    // negative, meaning "strlen it") for bodies of 2 GiB and up.
+    curl_easy_setopt(t.eh, CURLOPT_POSTFIELDSIZE_LARGE,
+                     static_cast<curl_off_t>(t.body.size()));
     curl_easy_setopt(t.eh, CURLOPT_POSTFIELDS, t.body.c_str());
   }
 
-  static size_t header_cb(char* data, size_t n, size_t l, std::string* buf) {
-    if (buf->empty()) buf->reserve(kHeaderReserve);  // no-op once sized
-    buf->append(data, n * l);
-    return n * l;
+  // Both write callbacks are called from C: an exception (bad_alloc on a
+  // huge response) must not unwind through libcurl. A short count makes
+  // curl fail the transfer with CURLE_WRITE_ERROR instead.
+  static size_t header_cb(char* data, size_t n, size_t l,
+                          std::string* buf) noexcept {
+    try {
+      if (buf->empty()) buf->reserve(kHeaderReserve);  // no-op once sized
+      buf->append(data, n * l);
+      return n * l;
+    } catch (...) {  // LCOV_EXCL_START: out of memory
+      return 0;
+    }  // LCOV_EXCL_STOP
   }
 
-  static size_t body_write_cb(char* data, size_t n, size_t l, Transfer* t) {
-    if (t->buffer.empty()) {
-      curl_off_t len = 0;
-      if (curl_easy_getinfo(t->eh, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &len) ==
-              CURLE_OK &&
-          len > 0) {
-        t->buffer.reserve(static_cast<size_t>(len));
+  static size_t body_write_cb(char* data, size_t n, size_t l,
+                              Transfer* t) noexcept {
+    const size_t size = n * l;
+    try {
+      if (t->buffer.empty()) {
+        curl_off_t len = 0;
+        if (curl_easy_getinfo(t->eh, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T,
+                              &len) == CURLE_OK &&
+            len > 0) {
+          // Content-Length counts the encoded bytes, so this is a hint
+          // only; the limit proper is enforced on what is written, below.
+          size_t hint = kMaxBodyReserve;
+          if (static_cast<std::uint64_t>(len) < hint) {
+            hint = static_cast<size_t>(len);
+          }
+          if (t->max_body != 0 && t->max_body < hint) hint = t->max_body;
+          t->buffer.reserve(hint);
+        }
       }
-    }
-    t->buffer.append(data, n * l);
-    return n * l;
+      if (t->max_body != 0 && size > t->max_body - t->buffer.size()) {
+        t->too_large = true;  // reported as CURLE_FILESIZE_EXCEEDED
+        return 0;             // size > 0 here, so 0 is a short count
+      }
+      t->buffer.append(data, size);
+      return size;
+    } catch (...) {  // LCOV_EXCL_START: out of memory
+      return 0;
+    }  // LCOV_EXCL_STOP
   }
 
   // curl asks us (not the OS directly) for sockets, so every fd it uses is
@@ -736,6 +851,12 @@ class Client {
     state->socket.open(protocol, ec);
     if (ec) return CURL_SOCKET_BAD;
     const curl_socket_t fd = state->socket.native_handle();
+#if !defined(_WIN32)
+    // libcurl's own opener sets close-on-exec and asio does not: without
+    // it every connection (TLS sessions included) leaks into any child
+    // process the application spawns.
+    ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
     state->fd = fd;
     self->sockets_[fd] = std::move(state);
     return fd;
@@ -922,11 +1043,13 @@ class Client {
       Transfer* t = nullptr;
       long http_code = 0;
       // msg must not be dereferenced after curl_multi_remove_handle().
-      const CURLcode curl_code = msg->data.result;
+      CURLcode curl_code = msg->data.result;
       CURL* const eh = msg->easy_handle;
       curl_easy_getinfo(eh, CURLINFO_PRIVATE, &t);
       curl_easy_getinfo(eh, CURLINFO_RESPONSE_CODE, &http_code);
       curl_multi_remove_handle(multi_, eh);
+      // Our own abort surfaces as a generic write error; name the cause.
+      if (t->too_large) curl_code = CURLE_FILESIZE_EXCEEDED;
 
       Response res{curl_code, http_code, std::move(t->buffer),
                    std::move(t->header_buffer)};
@@ -938,7 +1061,10 @@ class Client {
       // Single-threaded by contract: the handler's executor is this
       // io_context, where we already are — invoke without the
       // type-erased dispatch hop.
+      // The handler may destroy the client; stop before touching it again.
+      const std::shared_ptr<bool> alive = alive_;
       std::move(handler)(ec, std::move(res));
+      if (!*alive) return;
     }
   }
 
@@ -952,8 +1078,10 @@ class Client {
   net::steady_timer timer_;
   // Keyed by the descriptor curl reports (SocketState::fd).
   std::unordered_map<curl_socket_t, std::shared_ptr<SocketState>> sockets_;
-  std::list<Transfer> transfers_;    // in flight
-  std::list<Transfer> idle_;         // warm nodes + handles for reuse (LIFO)
+  std::list<Transfer> transfers_;  // in flight
+  std::list<Transfer> idle_;       // warm nodes + handles for reuse (LIFO)
+  // In-flight transfers whose handler has a cancellation slot, by id.
+  std::unordered_map<std::uint64_t, std::list<Transfer>::iterator> cancellable_;
   const size_t max_pooled_handles_;  // cap on idle_; set by the constructor
   int running_ = 0;
   std::uint64_t next_transfer_id_ = 0;

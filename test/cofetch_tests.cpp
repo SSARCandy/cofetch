@@ -3,6 +3,8 @@
 #include <asio.hpp>
 #include <atomic>
 #include <cstdlib>
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -743,6 +745,150 @@ TEST(Local, foreign_socket_is_borrowed_and_closed) {
   const int err = errno;
   EXPECT_EQ(-1, rc);
   EXPECT_EQ(EBADF, err);
+}
+#endif
+
+// CR/LF (or NUL) in a header or URL would smuggle extra header lines, or a
+// second request, onto the wire: refused before anything is sent.
+TEST(Local, header_and_url_injection_rejected) {
+  asio::io_context io;
+  Client client(io);
+  int done = 0;
+  client.request("http://127.0.0.1:1/")
+      .headers({"X-A: 1\r\nX-Injected: 1"})
+      .get([&](std::error_code ec, const Response& res) {
+        EXPECT_EQ(static_cast<int>(CURLE_BAD_FUNCTION_ARGUMENT), ec.value());
+        EXPECT_FALSE(res.is_ok());
+        ++done;
+      });
+  client.request(std::string("http://127.0.0.1:1/\r\nHost: evil"))
+      .get([&](std::error_code ec, const Response&) {
+        EXPECT_EQ(static_cast<int>(CURLE_URL_MALFORMAT), ec.value());
+        ++done;
+      });
+  EXPECT_EQ(0, done);  // posted, never completed inside the initiating call
+  io.run();
+  EXPECT_EQ(2, done);
+}
+
+// Only http and https: a URL must not be able to read local files or reach
+// other services through libcurl's many other protocols.
+TEST(Local, non_http_scheme_rejected) {
+  asio::io_context io;
+  Client client(io);
+  bool done = false;
+  client.async_get(
+      "file:///etc/hosts", [&](std::error_code ec, const Response& res) {
+        EXPECT_EQ(static_cast<int>(CURLE_UNSUPPORTED_PROTOCOL), ec.value());
+        EXPECT_TRUE(res.data_.empty());
+        done = true;
+      });
+  io.run();
+  EXPECT_TRUE(done);
+}
+
+TEST(Local, max_response_size) {
+  COFETCH_REQUIRE_ECHO();
+  asio::io_context io;
+  Client client(io);
+  int done = 0;
+  client.request(echo_base() + "/get")
+      .max_response_size(16)
+      .get([&](std::error_code ec, const Response& res) {
+        EXPECT_EQ(static_cast<int>(CURLE_FILESIZE_EXCEEDED), ec.value());
+        EXPECT_EQ(CURLE_FILESIZE_EXCEEDED, res.curl_code_);
+        EXPECT_LE(res.data_.size(), 16u);
+        ++done;
+      });
+  client.request(echo_base() + "/get")
+      .max_response_size(1 << 20)
+      .get([&](std::error_code ec, const Response& res) {
+        EXPECT_FALSE(ec);
+        EXPECT_TRUE(res.is_ok());
+        ++done;
+      });
+  io.run();
+  EXPECT_EQ(2, done);
+  // The cap belongs to the request, not to the pooled handle it ran on.
+  client.async_get(echo_base() + "/get",
+                   [&](std::error_code ec, const Response& res) {
+                     EXPECT_FALSE(ec);
+                     EXPECT_TRUE(res.is_ok());
+                     ++done;
+                   });
+  io.restart();
+  io.run();
+  EXPECT_EQ(3, done);
+}
+
+// A completion handler may destroy the client that invoked it.
+TEST(Local, client_destroyed_inside_handler) {
+  COFETCH_REQUIRE_ECHO();
+  asio::io_context io;
+  auto client = std::make_unique<Client>(io);
+  int done = 0;
+  for (int i = 0; i < 4; ++i) {
+    client->async_get(echo_base() + "/get",
+                      [&](std::error_code, const Response&) {
+                        ++done;
+                        client.reset();
+                      });
+  }
+  io.run();
+  EXPECT_EQ(1, done);  // the rest were dropped with the client
+}
+
+// An exception from a Request::curl hook reaches the caller and leaves
+// nothing behind: no stuck transfer, and the client keeps working.
+TEST(Local, throwing_curl_hook_leaves_client_usable) {
+  COFETCH_REQUIRE_ECHO();
+  asio::io_context io;
+  Client client(io);
+  bool called = false;
+  EXPECT_THROW(
+      client.request(echo_base() + "/get")
+          .curl([](CURL*) { throw std::runtime_error("hook"); })
+          .get([&](std::error_code, const Response&) { called = true; }),
+      std::runtime_error);
+  bool done = false;
+  client.async_get(echo_base() + "/get",
+                   [&](std::error_code ec, const Response& res) {
+                     EXPECT_FALSE(ec);
+                     EXPECT_TRUE(res.is_ok());
+                     done = true;
+                   });
+  io.run();
+  EXPECT_TRUE(done);
+  EXPECT_FALSE(called);
+}
+
+#if !defined(_WIN32)
+int record_cloexec(void* p, curl_socket_t fd, curlsocktype) {
+  *static_cast<int*>(p) = ::fcntl(fd, F_GETFD);
+  return CURL_SOCKOPT_OK;
+}
+
+// Connection sockets must not leak into child processes.
+TEST(Local, sockets_are_close_on_exec) {
+  COFETCH_REQUIRE_ECHO();
+  asio::io_context io;
+  Client client(io);
+  int flags = 0;
+  bool done = false;
+  client.request(echo_base() + "/get")
+      .headers({"Connection: close"})  // force a fresh socket
+      .curl([&](CURL* h) {
+        curl_easy_setopt(h, CURLOPT_FRESH_CONNECT, 1L);
+        curl_easy_setopt(h, CURLOPT_SOCKOPTFUNCTION, record_cloexec);
+        curl_easy_setopt(h, CURLOPT_SOCKOPTDATA, &flags);
+      })
+      .get([&](std::error_code ec, const Response&) {
+        EXPECT_FALSE(ec);
+        done = true;
+      });
+  io.run();
+  EXPECT_TRUE(done);
+  EXPECT_NE(0, flags & FD_CLOEXEC);
 }
 #endif
 
