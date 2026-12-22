@@ -72,6 +72,7 @@ http.request(url)
     .body("field=value")                          // request body
     .timeout(std::chrono::milliseconds(1500))     // whole-transfer cap, ms (default 5s)
     .follow_redirects()                           // chase 3xx, ≤30 hops (default: off)
+    .max_response_size(8 << 20)                   // body cap in bytes, after decompression (default: unlimited)
     .curl([](CURL* h) { /* raw handle, runs last */ });
 ```
 
@@ -105,8 +106,20 @@ req.method(cofetch::Request::Method::POST)   // GET | POST | PUT | PATCH | DEL
    .body("hello")
    .timeout(std::chrono::milliseconds(2500))
    .follow_redirects(10)
+   .max_response_size(8 << 20)
    .curl([](CURL* h) { /* per-request libcurl tweaks */ });
 ```
+
+**Safety defaults**
+
+- Only `http://` and `https://` URLs are accepted, for the request and for
+  every redirect hop; anything else fails with `CURLE_UNSUPPORTED_PROTOCOL`.
+  Widen it per request with `.curl()` and `CURLOPT_PROTOCOLS_STR`.
+- A header containing CR, LF or NUL fails with `CURLE_BAD_FUNCTION_ARGUMENT`,
+  and such a URL with `CURLE_URL_MALFORMAT`, before anything is sent.
+- The response body is buffered in memory and unbounded by default. For
+  servers you do not trust set `max_response_size(bytes)`: the count is taken
+  after decompression, and a larger body fails with `CURLE_FILESIZE_EXCEEDED`.
 
 `Request::Method` — `GET`, `POST`, `PUT`, `PATCH`, `DEL`.
 
