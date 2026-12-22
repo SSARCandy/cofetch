@@ -34,6 +34,7 @@
 //
 #include <curl/curl.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -101,10 +102,15 @@ inline char ascii_lower(char c) {
 // per-process random seed: a peer cannot precompute a set of names that all
 // land in one bucket and turn headers() quadratic.
 inline size_t hash_seed() noexcept {
-  static const size_t seed = [] {
-    std::random_device rd;
-    return (static_cast<size_t>(rd()) << (sizeof(size_t) * 4)) ^ rd();
-  }();
+  static const size_t seed = []() noexcept {
+    try {
+      std::random_device rd;
+      return (static_cast<size_t>(rd()) << (sizeof(size_t) * 4)) ^ rd();
+    } catch (...) {  // LCOV_EXCL_START: no entropy source
+      return static_cast<size_t>(
+          std::chrono::steady_clock::now().time_since_epoch().count());
+    }  // LCOV_EXCL_STOP
+  }();  // LCOV_EXCL_BR_LINE: static-init guard
   return seed;
 }
 struct CiHash {
@@ -558,23 +564,24 @@ class Client {
     }
     curl_slist* chunk = nullptr;
     for (const auto& header : r.headers_) {
-      const bool bad = header.find_first_of(kForbidden) != std::string::npos;
-      curl_slist* const next =
-          bad ? nullptr : curl_slist_append(chunk, header.c_str());
-      if (next == nullptr) {  // rejected, or out of memory
+      if (header.find_first_of(kForbidden) != std::string::npos) {
         curl_slist_free_all(chunk);
-        return fail(std::move(h),
-                    bad ? CURLE_BAD_FUNCTION_ARGUMENT : CURLE_OUT_OF_MEMORY);
+        return fail(std::move(h), CURLE_BAD_FUNCTION_ARGUMENT);
       }
+      curl_slist* const next = curl_slist_append(chunk, header.c_str());
+      if (next == nullptr) {  // LCOV_EXCL_START: out of memory
+        curl_slist_free_all(chunk);
+        return fail(std::move(h), CURLE_OUT_OF_MEMORY);
+      }  // LCOV_EXCL_STOP
       chunk = next;
     }
 
     if (idle_.empty()) {
       CURL* const eh = curl_easy_init();
-      if (eh == nullptr) {
+      if (eh == nullptr) {  // LCOV_EXCL_START: out of memory
         curl_slist_free_all(chunk);
         return fail(std::move(h), CURLE_FAILED_INIT);
-      }
+      }  // LCOV_EXCL_STOP
       configure_handle(eh);
       transfers_.emplace_front(eh);
     } else {
@@ -642,8 +649,9 @@ class Client {
       try {
         r.curl_setup_(eh);
       } catch (...) {
-        // The hook's exception goes to the caller of the initiating
-        // function; the transfer never starts and its handler is dropped.
+        // The hook's exception leaves through the initiating function (for
+        // use_awaitable that is io_context::run(), not the coroutine); the
+        // transfer never starts and its handler is dropped.
         const Handler dropped = std::move(t.handler);
         retire(t, /*scrub=*/true);
         throw;
@@ -814,11 +822,9 @@ class Client {
             len > 0) {
           // Content-Length counts the encoded bytes, so this is a hint
           // only; the limit proper is enforced on what is written, below.
-          size_t hint = kMaxBodyReserve;
-          if (static_cast<std::uint64_t>(len) < hint) {
-            hint = static_cast<size_t>(len);
-          }
-          if (t->max_body != 0 && t->max_body < hint) hint = t->max_body;
+          size_t hint = static_cast<size_t>(std::min<std::uint64_t>(
+              static_cast<std::uint64_t>(len), kMaxBodyReserve));
+          if (t->max_body != 0) hint = std::min(hint, t->max_body);
           t->buffer.reserve(hint);
         }
       }
